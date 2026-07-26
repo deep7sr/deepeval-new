@@ -1,0 +1,103 @@
+# LiteLLM proxy config wiring in the DeepEval faithfulness guardrail.
+#
+#   pip install -e .
+#   litellm --config config/litellm_config.yaml
+#
+# On the `guardrail:` line below: LiteLLM resolves that dotted path as a FILE
+# PATH relative to this config file's directory -- `litellm_guardrail` means
+# `config/litellm_guardrail.py`, which is the shim that imports the real class
+# from the installed package. It is not a normal Python import, so moving the
+# config without moving the shim will break startup with
+# "Could not find module file ...".
+
+model_list:
+  # ---- the frontier models your applications actually call ----------------
+  - model_name: gpt-4o
+    litellm_params:
+      model: openai/gpt-4o
+      api_key: os.environ/OPENAI_API_KEY
+
+  - model_name: claude-sonnet-5
+    litellm_params:
+      model: anthropic/claude-sonnet-5
+      api_key: os.environ/ANTHROPIC_API_KEY
+
+  # ---- the open-source judge, exposed for observability -------------------
+  # Optional. The guardrail talks to the judge directly over its own HTTP
+  # client, NOT through this entry -- listing it here just lets you smoke-test
+  # the judge through the proxy. Do not enable the guardrail on this model.
+  - model_name: judge
+    litellm_params:
+      model: hosted_vllm/Qwen/Qwen2.5-7B-Instruct
+      api_base: os.environ/JUDGE_API_BASE
+      api_key: os.environ/JUDGE_API_KEY
+
+guardrails:
+  - guardrail_name: "deepeval-faithfulness"
+    litellm_params:
+      guardrail: litellm_guardrail.DeepEvalFaithfulnessGuardrail
+      # post_call is the only mode this guardrail supports: it needs the
+      # model's answer before it can grade it.
+      mode: "post_call"
+      # default_on: true applies it to every request. Prefer false plus an
+      # explicit `"guardrails": ["deepeval-faithfulness"]` on the RAG routes --
+      # a faithfulness check on a non-RAG request is pure latency.
+      default_on: false
+
+      # --- judge (the open-source LLM-as-a-judge) --------------------------
+      judge_model: "Qwen/Qwen2.5-7B-Instruct"
+      judge_api_base: os.environ/JUDGE_API_BASE
+      judge_api_key: os.environ/JUDGE_API_KEY
+      judge_temperature: 0.0
+      judge_timeout: 20.0
+      judge_max_concurrency: 8
+      # true for vLLM / SGLang / TGI (guided decoding via json_schema).
+      # false for Ollama and other json_object-only servers.
+      judge_supports_json_schema: true
+
+      # --- metric ----------------------------------------------------------
+      threshold: 0.7
+      include_reason: true
+      evaluation_timeout: 45.0
+
+      # --- retry loop -------------------------------------------------------
+      max_retries: 2
+      retry_temperature: 0.2
+      retry_timeout: 60.0
+
+      # --- policy -----------------------------------------------------------
+      # fallback | block | pass
+      on_exhausted: "fallback"
+      # open  -> judge down means the answer goes out unchecked (availability)
+      # closed -> judge down is treated as a failure (safety)
+      on_error: "open"
+      fallback_message: >-
+        I could not produce an answer that is fully supported by the provided
+        source material, so I'd rather not answer than risk giving you something
+        inaccurate. Please rephrase your question or check the source documents
+        directly.
+
+      # --- where the retrieval context comes from ---------------------------
+      context_metadata_keys: ["retrieval_context", "context", "documents"]
+      context_tags: ["context", "document", "doc"]
+      extract_context_from_messages: true
+      require_context: false
+
+      # --- cost control -----------------------------------------------------
+      min_output_chars: 40
+      max_output_chars: 20000
+      skip_tool_calls: true
+
+      # --- streaming --------------------------------------------------------
+      # Leave false unless you accept losing time-to-first-token. See README.
+      buffer_streaming: false
+
+litellm_settings:
+  # The guardrail logs its verdict through LiteLLM's standard guardrail
+  # logging, so any callback you enable here will carry the scores.
+  set_verbose: false
+  # Keep judge traffic off the proxy's own retry/fallback machinery.
+  drop_params: true
+
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY

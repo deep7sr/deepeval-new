@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "deepeval-faithfulness-guardrail"
+version = "0.1.0"
+description = "LiteLLM post-call guardrail that grades answers with DeepEval's faithfulness metric and retries ungrounded ones"
+requires-python = ">=3.9"
+dependencies = [
+    "litellm>=1.90",
+    "deepeval>=2.9",
+    "openai>=1.60",
+]
+
+[project.optional-dependencies]
+proxy = ["litellm[proxy]>=1.90"]
+test = ["pytest>=8.0", "pytest-asyncio>=0.24", "pyyaml"]
+
+[tool.setuptools]
+packages = ["deepeval_guardrail"]
