@@ -7,8 +7,9 @@ and the deepeval source (`confident-ai/deepeval`, main).
 Verdict: **the hook choice is right, the surrounding assumptions are not.**
 Three of the four "open decisions" resolve to *no*, and there are five
 production hazards the handoff does not mention. Nothing here requires
-abandoning the design — but the rollout order should change, and the retry
-loop should not be in v1.
+abandoning the design — but the rollout order should change, the LLM extractor
+should be replaced with a deterministic resolver (§3.4), and the retry loop
+should not be in v1.
 
 ---
 
@@ -202,21 +203,89 @@ Ship the enforcement ladder instead: **observe → block/static-fallback →
 already provides `modify_response` with a `modify_response_message`, so the
 static-fallback path may need no custom code at all.
 
-### 3.4 Add a deterministic pre-filter before the LLM extractor
+### 3.4 Replace the LLM extractor with a deterministic context resolver
 
-The extractor is the load-bearing component and the plan sends every request
-straight to an LLM. Most real RAG prompts carry structural markers: explicit
-delimiters, `Context:` / `Documents:` headers, XML-ish tags, numbered chunks,
-a trailing `Question:`. Try cheap heuristics first; fall back to the LLM only
-when they fail.
+This is the largest change to the handoff, and it follows from a source-level
+fact the original design did not account for.
 
-This cuts extraction cost substantially (relevant given §2.1), reduces variance,
-and gives you a free health signal: the heuristic-hit rate tells you how
-standardised your teams' prompts actually are.
+**Faithfulness never reads `input`.** `FaithfulnessMetric.a_measure` touches
+only `retrieval_context` and `actual_output`. The three prompts confirm it:
 
-Also have the extractor emit a **confidence signal**, and no-op on low
-confidence — not just on parse failure. Scoring against a bad question/context
-split is worse than not scoring.
+| Prompt | Consumes |
+|---|---|
+| `templates/generate_truths.txt` | `retrieval_context` |
+| `templates/generate_claims.txt` | `actual_output` |
+| `templates/generate_verdicts.txt` | `retrieval_context` + `claims` |
+
+`input` is a required `LLMTestCase` field for validation only; it reaches no
+prompt. Pass the last user message verbatim and the score is identical.
+
+So **half of what the extractor was built for — splitting question from
+context — is dead weight for faithfulness.** It only earns its cost for answer
+relevancy, which does consume `input`. Handoff decision §6 is therefore
+inverted: the metric that actually needs the question is the deferred one.
+
+#### Why "just pass the whole blob" is still wrong
+
+Tempting conclusion: skip extraction entirely, pass the whole user message as
+`retrieval_context`. That biases the score in the dangerous direction.
+
+`generate_truths` extracts "a comprehensive list of FACTUAL, undisputed truths"
+from whatever it is given. Hand it the full user turn and the truths list
+absorbs the retrieved chunks (wanted), the question restated as an assertion,
+instructional text, and — the acute case — **few-shot examples embedded in the
+user message**.
+
+`generate_verdicts` then asks whether each claim *"contradicts any facts in the
+retrieval context"*. That is a contradiction test, not entailment, and `idk` is
+a third bucket that counts as faithful by default
+(`penalize_ambiguous_claims=False`).
+
+Net effect: **a larger context blob makes claims easier to pass.** Junk moves
+the score up. For a hallucination guardrail that produces silent false passes —
+precisely the failure the guardrail exists to catch. A model copying a fact out
+of a few-shot example scores as fully grounded.
+
+Handoff §2 said faithfulness "tolerates raw-blob context better than contextual
+relevancy." True, but the wrong frame: contextual relevancy fails *loudly*
+(score collapses), faithfulness fails *quietly* (score inflates). Quiet is worse.
+
+#### The resolver
+
+A config-driven strategy ladder, per guardrail / per team:
+
+1. **Explicit — best.** LiteLLM Enterprise already carries out-of-band guardrail
+   params: `get_guardrail_dynamic_request_body_params()` reads them from the
+   request body. A team that wants accurate scoring sends
+   `guardrails: {"rag-faithfulness": {"extra_body": {"retrieval_context": [...]}}}`.
+   Zero ambiguity, zero extraction cost, and it stays opt-in — a carrot, not the
+   client-side contract the project set out to avoid.
+2. **Delimiter.** Configured markers (`<context>…</context>`,
+   `Context:` / `Question:`, `---`), configurable per team.
+3. **Structural heuristic.** The "context in the user turn, question last"
+   hypothesis, made explicit and therefore measurable.
+4. **Whole-blob fallback.** Allowed, but the result is flagged low-confidence,
+   logged as such, and **never used for enforcement** — observe only.
+
+LLM extraction becomes strategy 5, added only if the phase-1 measurement (§6)
+shows the deterministic strategies do not cover real traffic — and then per
+team, not globally.
+
+What this buys: one fewer LLM call per request (the largest line item against
+the §2.1 token budget), removal of the prompt-injection bypass in §5.6
+(untrusted text cannot steer a regex), and deterministic scores — which is what
+makes threshold calibration meaningful at all.
+
+#### Two details
+
+- Pass `retrieval_context` as a **list of separate chunks** wherever the split
+  is available, not one concatenated string. `generate_truths.txt` explicitly
+  demands *"These truths, MUST BE COHERENT. They must NOT be taken out of
+  context."* — chunk boundaries help it hold.
+- Evaluate `penalize_ambiguous_claims=True` in observe mode: it makes `idk`
+  count against the score, partly offsetting blob inflation.
+  `truths_extraction_limit` caps noise too, but neither fixes few-shot
+  contamination — only clean chunk boundaries do.
 
 ### 3.5 Reconsider the "no shared cache" decision
 
@@ -230,7 +299,9 @@ depends on the other having run. It just avoids paying twice for a
 deterministic pure function of the input.
 
 Given the token budget in §2.1, this is worth revisiting. Put it in the sidecar
-where it belongs.
+where it belongs. Note that §3.4 largely dissolves the problem: a deterministic
+resolver costs no LLM call, so there is nothing expensive left to cache on the
+extraction side.
 
 ### 3.6 Drop the reason call
 
@@ -322,11 +393,20 @@ streaming is unenforced and alarm on the rate.
 support on your account (§2.2). Paid Groq tier or self-hosted judge (§2.1).
 Sidecar vs in-process (§3.1). Sampling rate.
 
-**Phase 1 — extractor + offline eval.** Sample 100–200 real prompts from proxy
-logs across teams. Hand-label question/context. Measure extractor accuracy and
-heuristic hit rate. **Hard gate:** if the extractor is unreliable, everything
-downstream is noise. This is the highest-value work in the project and it does
-not touch LiteLLM at all.
+**Phase 1 — measure prompt shapes, then build the resolver.** Sample 100–200
+real requests per team from proxy logs and *look at how context is actually
+laid out*. The outcome decides the design (§3.4):
+
+| Finding | Move |
+|---|---|
+| One dominant layout | Hard-code a splitter. No LLM. |
+| A few layouts, stable per team | Per-team delimiter config. No LLM. |
+| Genuinely chaotic | Only then consider LLM extraction, per team. |
+
+Hand-label context/no-context on that sample and measure resolver accuracy.
+**Hard gate:** if context resolution is unreliable, everything downstream is
+noise. This is the highest-value work in the project, it is roughly an hour to
+get the first answer, and it does not touch LiteLLM at all.
 
 **Phase 2 — scoring sidecar.** FastAPI service owning deepeval, `/score`
 endpoint, `/health`, timeout, semaphore, content-hash cache. Reuses the phase-1
@@ -343,9 +423,11 @@ Confirm added p99 latency and judge cost against budget.
 only if phase-4 data shows unfaithful responses are frequent enough and
 regeneration actually fixes them.
 
-**Phase 6 — `rag-answer-relevancy`.** Reconsider handoff decision §6 here: it is
-referenceless, so the extractor buys much less. Given §2.1's token budget,
-running it on the raw last user message is defensible.
+**Phase 6 — `rag-answer-relevancy`.** Handoff decision §6 is inverted (§3.4):
+answer relevancy is the metric that actually consumes `input`, so question
+extraction matters *here* and nowhere else. Whether it justifies an LLM call
+against the §2.1 token budget is the open question — start with the raw last
+user message and measure the gap.
 
 ---
 
